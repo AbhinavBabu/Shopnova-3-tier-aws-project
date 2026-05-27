@@ -1,6 +1,0 @@
-apiVersion: v2
-name: shopnova-config
-description: Helm chart for ShopNova shared ConfigMap and Secret prerequisites
-type: application
-version: 0.1.0
-appVersion: "1.0.0"

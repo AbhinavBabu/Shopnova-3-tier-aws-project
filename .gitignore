@@ -2,13 +2,19 @@
 node_modules/
 npm-debug.log*
 
-# Environment files — keep .env.example, ignore actual .env
+# Environment files — example files are safe to commit, actual secrets are not
 .env
-!.env.example
+.env.local
+.env.backend.local
+.env.frontend.local
+!infrastructure/env/.env.example
+!infrastructure/env/backend.env.example
+!infrastructure/env/frontend.env.example
 
 # Build outputs
 dist/
 build/
+coverage/
 
 # OS
 .DS_Store
@@ -22,12 +28,9 @@ Thumbs.db
 *.log
 logs/
 
-# AWS credentials / SSH keys
+# AWS credentials / SSH keys — never commit
 *.pem
 *.key
 
 # Database dumps — never commit backup data
 mongo-backup/
-
-# Kubernetes secrets with real values — fill locally, never commit
-k8s/secrets.yaml

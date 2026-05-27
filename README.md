@@ -1,186 +1,234 @@
-# ShopNova — EKS Deployment
+# ShopNova — AWS 3-Tier Microservices Architecture
 
-> **Stack**: Amazon EKS · AWS Load Balancer Controller · Helm · Amazon SQS · MongoDB (StatefulSet)
+> **Production-inspired scalable 3-tier microservices e-commerce platform deployed on AWS**
 
-A production-ready microservices deployment for the ShopNova e-commerce platform on AWS.
+[![Architecture](https://img.shields.io/badge/Architecture-3--Tier%20AWS-orange?style=flat-square)](docs/architecture/architecture-overview.md)
+[![Docker](https://img.shields.io/badge/Container-Docker%20Compose-blue?style=flat-square)](infrastructure/docker/)
+[![Node.js](https://img.shields.io/badge/Backend-Node.js%2020-green?style=flat-square)](services/)
+[![React](https://img.shields.io/badge/Frontend-React%2018-61DAFB?style=flat-square)](services/frontend-service/)
+[![MongoDB](https://img.shields.io/badge/Database-MongoDB%207-brightgreen?style=flat-square)](docs/deployment/mongodb-setup.md)
+[![SQS](https://img.shields.io/badge/Messaging-Amazon%20SQS-FF9900?style=flat-square)](docs/architecture/sqs-flow.md)
 
 ---
 
-## Repository Structure
+## Overview
 
-```
-shopnova-deployment/
-├── services/                    # Application source code
-│   ├── auth-service/
-│   ├── product-service/
-│   ├── order-service/
-│   ├── notification-service/
-│   └── frontend-service/
-│
-├── helm/                        # Helm charts (one per service)
-│   ├── shopnova-config/         # Shared Namespace + ConfigMap
-│   ├── auth/
-│   ├── product/
-│   ├── order/
-│   ├── notification/
-│   ├── frontend/
-│   └── ingress/
-│
-├── k8s/                         # Raw Kubernetes manifests
-│   ├── storageclass.yaml        # EBS StorageClass for MongoDB
-│   ├── mongo-statefulset.yaml   # MongoDB StatefulSet + headless Service
-│   └── secrets.yaml             # Secret template (sanitized — fill locally)
-│
-├── scripts/
-│   ├── deploy.sh                # One-shot deploy to EKS
-│   └── destroy.sh               # Teardown all Helm releases
-│
-├── docs/
-│   └── architecture.md          # System architecture overview
-│
-├── eks-cluster.yaml             # eksctl cluster definition
-├── docker-compose.yml           # Local development only
-├── iam-policy.json              # IAM policy for AWS Load Balancer Controller
-├── .env.example                 # Environment variable reference
-└── .gitignore
-```
+ShopNova is a fully containerised, cloud-native e-commerce application built to demonstrate real-world AWS infrastructure design. It implements a clean 3-tier architecture — presentation, application, and data — across isolated network layers with production-grade concerns: load balancing, auto scaling, asynchronous messaging, private subnet isolation, and IAM-based access control.
+
+The project is intentionally designed to reflect what a **startup-scale production deployment on AWS looks like** — not just a Docker tutorial, but a system that could handle real traffic, scale under load, and recover from failures automatically.
 
 ---
 
 ## Architecture
 
 ```
-Internet
-   │
-   ▼
-AWS ALB  (internet-facing)
-   │
-   ├── /api/auth      → auth-service:8001
-   ├── /api/products  → product-service:8002
-   ├── /api/orders    → order-service:8003
-   └── /              → frontend-service:3000  (React SPA / nginx)
-
-order-service ──► Amazon SQS ──► notification-service:8004
-              (async, decoupled)   (internal ClusterIP, email via Gmail SMTP)
+                          ┌─────────────────┐
+          Users           │   Route 53      │
+         ────────────────►│   DNS           │
+                          └────────┬────────┘
+                                   │
+                          ┌────────▼────────┐
+                          │  External ALB   │ ← Internet-facing
+                          │  (Public ALBs)  │
+                          └────────┬────────┘
+                                   │
+                     ┌─────────────▼──────────────┐
+                     │       Frontend EC2          │
+                     │   nginx + React SPA         │ ← Public Subnet
+                     │     (port 3000)             │
+                     └─────────────┬──────────────┘
+                                   │ /api/* proxy
+                          ┌────────▼────────┐
+                          │  Internal ALB   │ ← Private, not internet-accessible
+                          │ (path routing)  │
+                          └────────┬────────┘
+                    ┌──────────────┼──────────────┐
+                    │              │              │
+             ┌──────▼──────┐ ┌────▼────┐ ┌──────▼──────┐
+             │auth-service │ │product  │ │order-service│ ← Private Subnet
+             │   :8001     │ │:8002    │ │   :8003     │   (Auto Scaling Group)
+             └─────────────┘ └─────────┘ └──────┬──────┘
+                                                 │ SQS
+                                         ┌───────▼───────┐
+                                         │notification-  │
+                                         │service :8004  │ ← SQS Consumer
+                                         └───────┬───────┘
+                                                 │ Email
+                                                 ▼
+                                           User Inbox
+                    │              │              │
+                    └──────────────▼──────────────┘
+                                   │ TCP:27017
+                          ┌────────▼────────┐
+                          │   MongoDB EC2   │ ← Private DB Subnet
+                          │  (port 27017)   │   (no public IP)
+                          └─────────────────┘
 ```
-
-See [docs/architecture.md](docs/architecture.md) for full details.
 
 ---
 
-## Prerequisites
+## AWS Services Used
 
-1. An EKS cluster — create one with:
-   ```bash
-   eksctl create cluster -f eks-cluster.yaml
-   ```
-2. AWS Load Balancer Controller installed in the cluster
-3. `kubectl` configured against the cluster
-4. `helm` v3+
+| Service | Role |
+|---|---|
+| **EC2** | Hosts frontend, backend services, and MongoDB |
+| **Application Load Balancer (x2)** | External (public) + Internal (private) routing |
+| **Auto Scaling Group** | Horizontally scales backend EC2 instances |
+| **Launch Templates** | Defines the backend EC2 configuration |
+| **Target Groups** | Health-check-based routing to service ports |
+| **Route 53** | DNS — maps custom domain to External ALB |
+| **Amazon SQS** | Async order-notification event queue |
+| **IAM Roles** | Least-privilege SQS access for EC2 instances |
+| **NAT Gateway** | Outbound internet for private subnet resources |
+| **VPC + Subnets** | Network isolation (public / private / DB layers) |
+| **Security Groups** | Firewall rules between each layer |
 
 ---
 
-## Deploying
+## Microservices
 
-### Step 1 — Fill in secrets
+| Service | Port | Technology | Responsibility |
+|---|---|---|---|
+| **auth-service** | 8001 | Node.js + Express + JWT | User registration, login, token issuance |
+| **product-service** | 8002 | Node.js + Express + Mongoose | Product catalogue, auto-seeding |
+| **order-service** | 8003 | Node.js + Express + SQS SDK | Order creation, SQS event publishing |
+| **notification-service** | 8004 | Node.js + Nodemailer + SQS SDK | SQS polling, email confirmation |
+| **frontend-service** | 3000 | React 18 + Vite + nginx | SPA + API reverse proxy |
 
-Edit `k8s/secrets.yaml` locally (it is gitignored — never commit real values):
+---
 
-```yaml
-stringData:
-  AUTH_MONGO_URI: "mongodb://****/authdb"
-  PRODUCT_MONGO_URI: "mongodb://****/productdb"
-  ORDER_MONGO_URI: "mongodb://****/orderdb"
-  JWT_SECRET: "your-jwt-secret"
-  EMAIL_USER: "your@gmail.com"
-  EMAIL_PASS: "your-app-password"
-  SQS_QUEUE_URL: "https://sqs.us-east-1.amazonaws.com/<account>/<queue>"
+## Key Features
+
+- **3-Tier Architecture** — Strict separation of presentation, application, and data tiers
+- **Auto Scaling** — Backend fleet scales automatically based on CPU utilisation
+- **Zero-Downtime Routing** — ALB drains connections before replacing unhealthy instances
+- **Async Notifications** — SQS decouples order creation from email delivery
+- **Private Networking** — Backend services and MongoDB have no internet exposure
+- **IAM Instance Roles** — No hardcoded AWS credentials; EC2 inherits permissions automatically
+- **Runtime Config** — nginx reverse proxy targets are environment-variable-driven (`envsubst`)
+- **Local Dev Parity** — Same services run locally with `docker compose` — no cloud account needed
+
+---
+
+## Repository Structure
+
+```
+shopnova-3-tier/
+│
+├── docs/                        # Architecture and deployment documentation
+│   ├── architecture/            # System design, networking, security, scaling
+│   └── deployment/              # Step-by-step AWS deployment guides
+│
+├── infrastructure/              # Infrastructure configuration
+│   ├── docker/                  # Docker Compose files (local + split-EC2)
+│   └── env/                     # Environment variable templates
+│
+├── services/                    # Application microservices
+│   ├── auth-service/            # Authentication (port 8001)
+│   ├── product-service/         # Products (port 8002)
+│   ├── order-service/           # Orders + SQS producer (port 8003)
+│   ├── notification-service/    # Email + SQS consumer (port 8004)
+│   └── frontend-service/        # React SPA + nginx (port 3000)
+│
+├── assets/                      # Diagrams and presentation materials
+│   └── presentation/
+│
+├── .gitignore
+├── LICENSE
+├── PROJECT-STRUCTURE.md         # Detailed folder purpose reference
+└── README.md                    # This file
 ```
 
-### Step 2 — Deploy everything
+---
+
+## Local Development Setup
+
+**Prerequisites:** Docker Desktop 24+, Git
 
 ```bash
-bash scripts/deploy.sh
+# 1. Clone the repository
+git clone https://github.com/your-org/shopnova-3-tier.git
+cd shopnova-3-tier
+
+# 2. Configure environment (minimal setup — SQS/email optional locally)
+cp infrastructure/env/.env.example .env
+# Edit .env: set JWT_SECRET to any local string
+
+# 3. Start all services
+docker compose -f infrastructure/docker/docker-compose.yml --env-file .env up --build
+
+# 4. Open http://localhost:3000
 ```
 
-The script applies the StorageClass, MongoDB StatefulSet, secrets, and all Helm charts in order.
+The local Compose file starts all 5 services plus a MongoDB container — no cloud account required for local development.
 
-### Manual deployment
+For detailed setup: [docs/deployment/local-setup.md](docs/deployment/local-setup.md)
 
+---
+
+## Production Deployment Overview
+
+Deployment uses two separate Compose files — one per EC2 type:
+
+### Backend EC2 (private subnet)
 ```bash
-NAMESPACE=prod
+cp infrastructure/env/backend.env.example .env.backend.local
+# Fill in: MONGO_HOST, JWT_SECRET, SQS_QUEUE_URL, EMAIL_USER, EMAIL_PASS
 
-# Shared prerequisites (Namespace + ConfigMap)
-helm upgrade --install shopnova-config ./helm/shopnova-config \
-  --namespace $NAMESPACE --create-namespace
-
-# Kubernetes manifests
-kubectl apply -f k8s/storageclass.yaml
-kubectl apply -f k8s/mongo-statefulset.yaml
-kubectl apply -f k8s/secrets.yaml      # fill real values first
-
-# Services
-helm upgrade --install auth         ./helm/auth         -n $NAMESPACE
-helm upgrade --install product      ./helm/product      -n $NAMESPACE
-helm upgrade --install order        ./helm/order        -n $NAMESPACE
-helm upgrade --install notification ./helm/notification -n $NAMESPACE
-helm upgrade --install frontend     ./helm/frontend     -n $NAMESPACE
-helm upgrade --install ingress      ./helm/ingress      -n $NAMESPACE
+docker compose -f infrastructure/docker/docker-compose.backend.yml \
+  --env-file .env.backend.local up -d
 ```
 
----
-
-## Accessing the Application
-
+### Frontend EC2 (public subnet)
 ```bash
-# Get the ALB hostname (takes 1-2 minutes after ingress deploy)
-kubectl get ingress shopnova-alb-ingress -n prod \
-  -o jsonpath='{.status.loadBalancer.ingress[0].hostname}'
+cp infrastructure/env/frontend.env.example .env.frontend.local
+# Fill in: AUTH_SERVICE_HOST, PRODUCT_SERVICE_HOST, ORDER_SERVICE_HOST
+#          (all point to the Internal ALB DNS name, port 80)
+
+docker compose -f infrastructure/docker/docker-compose.frontend.yml \
+  --env-file .env.frontend.local up -d
 ```
 
----
-
-## Updating a Service Image
-
-```bash
-helm upgrade order ./helm/order -n prod --set image.tag=v1.2.3
-```
+For the complete deployment guide: [docs/deployment/ec2-deployment.md](docs/deployment/ec2-deployment.md)
 
 ---
 
-## Enabling HTTPS
+## Documentation
 
-1. Create an ACM certificate in your AWS account.
-2. Set the ARN in `helm/ingress/values.yaml`.
-3. Uncomment the HTTPS annotations in `helm/ingress/templates/ingress.yaml`.
-4. `helm upgrade ingress ./helm/ingress -n prod`
-
----
-
-## Teardown
-
-```bash
-bash scripts/destroy.sh
-```
-
----
-
-## Local Development
-
-```bash
-cp .env.example .env   # fill in values
-docker compose up --build
-# Open http://localhost:3000
-```
+| Document | Description |
+|---|---|
+| [Architecture Overview](docs/architecture/architecture-overview.md) | 3-tier model, AWS components, ALB-ASG-TG |
+| [Request Flow](docs/architecture/request-flow.md) | End-to-end request path from browser to MongoDB |
+| [Networking](docs/architecture/networking.md) | VPC, subnets, security groups, NAT Gateway |
+| [Security](docs/architecture/security.md) | IAM roles, private isolation, secret management |
+| [Scaling](docs/architecture/scaling.md) | Launch templates, ASG policies, health checks |
+| [SQS Flow](docs/architecture/sqs-flow.md) | Async notification producer/consumer pattern |
+| [Local Setup](docs/deployment/local-setup.md) | Run everything locally with Docker Compose |
+| [EC2 Deployment](docs/deployment/ec2-deployment.md) | Deploy to AWS EC2 step by step |
+| [ALB Setup](docs/deployment/alb-setup.md) | External and Internal ALB configuration |
+| [ASG Setup](docs/deployment/asg-setup.md) | Auto Scaling Group and scaling policies |
+| [Route 53 Setup](docs/deployment/route53-setup.md) | DNS, Alias records, ACM HTTPS |
+| [MongoDB Setup](docs/deployment/mongodb-setup.md) | MongoDB EC2 install and configuration |
+| [Common Errors](docs/troubleshooting/common-errors.md) | Diagnosis and fixes for 7 common failure types |
+| [Health Check Debugging](docs/troubleshooting/health-check-debugging.md) | ALB health check analysis and debugging |
 
 ---
 
-## Port Reference
+## Future Improvements
 
-| Service              | Port |
-|----------------------|------|
-| auth-service         | 8001 |
-| product-service      | 8002 |
-| order-service        | 8003 |
-| notification-service | 8004 |
-| frontend (nginx)     | 3000 |
+| Enhancement | Benefit |
+|---|---|
+| AWS Secrets Manager | Eliminate env file secrets; automatic rotation |
+| MongoDB Replica Set | High availability for the data tier |
+| CloudFront CDN | Cache React SPA globally; reduce frontend EC2 load |
+| ACM + HTTPS | Encrypted traffic via ALB with a free managed certificate |
+| Dead-Letter Queue (DLQ) | Capture unprocessable SQS messages for analysis |
+| CloudWatch Dashboards | Centralised monitoring for all services |
+| CI/CD Pipeline | GitHub Actions → ECR → rolling ASG Instance Refresh |
+| Multi-Region Failover | Route 53 failover routing between two regional deployments |
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE) for details.
